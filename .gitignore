@@ -1,0 +1,12 @@
+# data and outputs stay out of the repository
+results/
+videos/
+*.avi
+*.mp4
+*.parquet
+*.npy
+*.log
+# Python
+__pycache__/
+.ipynb_checkpoints/
+.venv/
