@@ -93,7 +93,56 @@ def is_mite(p, fps):
     return net >= C.MITE_NET_PX and net / max(path, 1e-9) >= C.MITE_STRAIGHTNESS
 
 
-def piece(args):
+class MiteTracker(Tracker):
+    """Tracker reduced to what step 1b uses: move_px, change (moving pixels) and blocks.
+    Same computations as Tracker.step for these three outputs; skips the body (body_px), the centre, the
+    spread, local_px and the grid, which are not needed here. Checked: outputs identical to Tracker."""
+
+    def step(self, grey):
+        self.i += 1
+        g = cv2.GaussianBlur(grey, (C.BLUR, C.BLUR), 0) if C.BLUR > 1 else grey
+        self.hist_g.append(g)
+        r = dict(move_px=0)
+        self.change = None
+        self.blocks = None
+        if len(self.hist_g) > self.lag:
+            before = self.hist_g[0]
+            dg = cv2.subtract(g[::4, ::4], before[::4, ::4], dtype=cv2.CV_16S)
+            med = float(np.median(dg))
+            b_ = cv2.add(before, int(round(med))) if med >= 0 else cv2.subtract(before, int(round(-med)))
+            _, ch = cv2.threshold(cv2.absdiff(g, b_), C.DIFF_THRESHOLD, 1, cv2.THRESH_BINARY)
+            ch = cv2.bitwise_and(ch, self.mask8)
+            if C.MIN_NEIGHBOURS > 1:
+                neighbours = cv2.boxFilter(ch, -1, (3, 3), normalize=False, borderType=cv2.BORDER_CONSTANT)
+                ch = cv2.bitwise_and(ch, (neighbours >= C.MIN_NEIGHBOURS).view(np.uint8))
+            n = cv2.countNonZero(ch)
+            r["move_px"] = n
+            if n:
+                b = self.b
+                it = cv2.integral(ch[:self.nby * b, :self.nbx * b])[::b, ::b]
+                self.blocks = (it[1:, 1:] - it[:-1, 1:] - it[1:, :-1] + it[:-1, :-1]).astype(np.float32)
+            self.change = ch
+        return r
+
+
+def components(ch):
+    """connectedComponentsWithStats restricted to the columns that contain moving pixels. Only columns are
+    cropped (all rows kept): spot labels, areas and boxes identical to the full image (checked); the x centre
+    is recomputed from the integer sum, as OpenCV does, so identical to the bit.
+    Returns n, lab (columns x0..x0+w), st, cen, (x0, 0)."""
+    x0, _, w, _ = cv2.boundingRect(ch)
+    if w == 0:
+        return 1, None, np.zeros((1, 5), np.int32), np.zeros((1, 2)), (0, 0)
+    n, lab, st, cen = cv2.connectedComponentsWithStats(np.ascontiguousarray(ch[:, x0:x0 + w]), connectivity=8)
+    st = st.copy()
+    st[:, 0] += x0
+    cen = cen.copy()
+    area = st[1:, 4].astype(np.float64)
+    cen[1:, 0] = (np.rint(cen[1:, 0] * area) + x0 * area) / area
+    return n, lab, st, cen, (x0, 0)
+
+
+def piece(args, fast=True):
     """Processes rows a..b (+ 10 s of context on each side for the tracks)."""
     video, first, a, b, n_tot, fps = args
     cv2.setNumThreads(2)   # several windows in parallel: each one should not take all the cores
@@ -108,13 +157,17 @@ def piece(args):
     amin, amax = C.MITE_AREA_PX
     for row, g in enumerate(read_in_background(cap, b0 - read_from + 1, roi), start=read_from):
         if tr is None:
-            tr = Tracker(fps, g.shape, roi)
+            tr = (MiteTracker if fast else Tracker)(fps, g.shape, roi)
             bs, nbx, nby = tr.b, tr.nbx, tr.nby
         r = tr.step(g)
         if row < a0 or tr.change is None:
             continue
         ch = tr.change
-        n, lab, st, cen = cv2.connectedComponentsWithStats(ch, connectivity=8)
+        if fast:
+            n, lab, st, cen, (ox, oy) = components(ch)
+        else:
+            n, lab, st, cen = cv2.connectedComponentsWithStats(ch, connectivity=8)
+            ox = oy = 0
         ok = np.flatnonzero((st[1:, 4] >= amin) & (st[1:, 4] <= amax)) + 1
         comps.append((row, np.c_[ok, cen[ok], st[ok, 4]] if len(ok) else np.zeros((0, 4))))
         if len(ok) and tr.blocks is not None:
@@ -122,7 +175,7 @@ def piece(args):
             lbs, blks, cnts = [], [], []
             for k in ok:
                 x, y, w, h = st[k, :4]
-                yy, xx = np.nonzero(lab[y:y + h, x:x + w] == k)
+                yy, xx = np.nonzero(lab[y - oy:y - oy + h, x - ox:x - ox + w] == k)
                 yy += y; xx += x
                 keep = (yy < nby * bs) & (xx < nbx * bs)
                 u, c_ = np.unique((yy[keep] // bs) * nbx + xx[keep] // bs, return_counts=True)
